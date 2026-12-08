@@ -9,16 +9,6 @@
 
 #include <semaphore.h>
 
-/*
- * 两线程模型:
- *   SPDK 线程 (reactor): 执行所有 blobstore 操作并轮询完成事件, 不允许阻塞
- *   工作线程 (pthread):  顺序调用同步接口, 阻塞等待 SPDK 线程完成
- *
- * 每个操作由三部分组成:
- *   zvfs_xxx_done  SPDK 线程上的完成回调
- *   zvfs_do_xxx    SPDK 线程上提交请求
- *   zvfs_xxx       工作线程调用的同步接口 (不能在 SPDK 线程上调用)
- */
 
 typedef struct zvfs_context_s {
     struct spdk_blob_store *bs;
