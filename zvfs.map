@@ -1,0 +1,8 @@
+{
+    global:
+        open; open64; read; write; lseek; lseek64; close;
+        zvfs_open; zvfs_read; zvfs_write; zvfs_lseek; zvfs_close;
+        zvfs_is_path; zvfs_is_fd;
+    local:
+        *;
+};

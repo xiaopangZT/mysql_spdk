@@ -1,2 +1,4 @@
-zv_fs.d
-zv_fs.o
+*.o
+*.d
+libzvfs.so
+zv_test

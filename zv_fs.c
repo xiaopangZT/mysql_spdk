@@ -4,28 +4,57 @@
 #include "spdk/env.h"
 #include "spdk/event.h"
 #include "spdk/log.h"
-#include "spdk/stdinc.h"
 #include "spdk/thread.h"
 
 #include <semaphore.h>
+#include <signal.h>
 
+#include "zv_fs.h"
 
-typedef struct zvfs_context_s {
+#define FILENAME_LEN 128
+#define ZVFS_MAX_FILES 128
+#define ZVFS_MAX_FDS 1024
+// ZVFS 的 fd 从这个值开始, 远大于内核会分配的 fd
+#define ZVFS_FD_BASE 0x40000000
+// DMA 中转缓冲区大小, 必须是 io unit 的整数倍
+#define ZVFS_DMA_BUF_SIZE (128 * 1024)
+// 单次读写上限, 与 Linux 内核一致
+#define ZVFS_MAX_RW 0x7ffff000UL
+// ZVFS_NO_HUGE=1 时向系统申请的内存 (MB)
+#define ZVFS_NO_HUGE_MEM_MB 1024
+
+typedef struct zvfs_filesystem_s {
     struct spdk_blob_store *bs;
-    spdk_blob_id blob_id;
-    struct spdk_blob *blb;
     struct spdk_io_channel *channel;
     uint64_t io_unit_size;
+    uint64_t cluster_size;
+    uint8_t *dma_buf;
+} zvfs_filesystem_t;
 
-    pthread_t worker;
-    bool worker_started;
-} zvfs_context_t;
+typedef struct zvfs_file_s {
+    char filename[FILENAME_LEN];
+    spdk_blob_id blob_id;
+    struct spdk_blob *blb;  // NULL 表示该槽位空闲
+    uint64_t size;          // 文件字节数
+    uint64_t clusters;      // blob 已分配的 cluster 数
+} zvfs_file_t;
+
+// 一次 open 对应一个句柄
+typedef struct zvfs_handle_s {
+    zvfs_file_t *file;      // NULL 表示该槽位空闲
+    uint64_t offset;
+    int flags;
+} zvfs_handle_t;
 
 // 一次同步调用对应一个请求
 typedef struct zvfs_req_s {
-    zvfs_context_t *ctx;
+    zvfs_filesystem_t *fs;
     sem_t sem;
     int rc;
+
+    spdk_blob_id blob_id;
+    struct spdk_blob *blb;
+    uint64_t clusters;
 
     // 读写参数
     void *buf;          // 必须是 spdk_malloc 分配的 DMA 内存
@@ -33,8 +62,24 @@ typedef struct zvfs_req_s {
     uint64_t length;    // 单位: io unit
 } zvfs_req_t;
 
-// 收到退出请求时 post
-static sem_t g_exit_sem;
+enum zvfs_state {
+    ZVFS_UNINIT,
+    ZVFS_READY,
+    ZVFS_FAILED,
+    ZVFS_STOPPED,
+};
+
+// g_lock 保护下面所有全局状态, 所有对外接口串行执行
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static enum zvfs_state g_state = ZVFS_UNINIT;
+static zvfs_filesystem_t g_fs;
+static zvfs_file_t g_files[ZVFS_MAX_FILES];
+static zvfs_handle_t g_handles[ZVFS_MAX_FDS];
+
+static pthread_t g_app_pthread;
+static sem_t g_app_ready;       // SPDK 启动成功或失败时 post
+static bool g_app_started;
+static pid_t g_pid;             // 初始化时的进程号, 用于识别 fork 出的子进程
 
 /* ---------------- 同步调用框架 ---------------- */
 
@@ -67,15 +112,17 @@ static int zvfs_sync_call(zvfs_req_t *req, spdk_msg_fn fn, const char *what) {
     return req->rc;
 }
 
-/* ---------------- blobstore init ---------------- */
+/* ---------------- blobstore init / unload ---------------- */
 
-void zvfs_bdev_event_call(enum spdk_bdev_event_type type, struct spdk_bdev *bdev, void *event_ctx) {}
+static void zvfs_bdev_event_call(enum spdk_bdev_event_type type, struct spdk_bdev *bdev,
+                                 void *event_ctx) {}
 
 static void zvfs_bs_init_done(void *cb_arg, struct spdk_blob_store *bs, int bserrno) {
     zvfs_req_t *req = (zvfs_req_t *)cb_arg;
     if (bserrno == 0) {
-        req->ctx->bs = bs;
-        req->ctx->io_unit_size = spdk_bs_get_io_unit_size(bs);
+        req->fs->bs = bs;
+        req->fs->io_unit_size = spdk_bs_get_io_unit_size(bs);
+        req->fs->cluster_size = spdk_bs_get_cluster_size(bs);
     }
     zvfs_req_done(req, bserrno);
 }
@@ -92,263 +139,579 @@ static void zvfs_do_bs_init(void *arg) {
     spdk_bs_init(bs_dev, NULL, zvfs_bs_init_done, req);
 }
 
-static int zvfs_bs_init(zvfs_context_t *ctx) {
-    zvfs_req_t req = { .ctx = ctx };
+static int zvfs_bs_init(zvfs_filesystem_t *fs) {
+    zvfs_req_t req = { .fs = fs };
     return zvfs_sync_call(&req, zvfs_do_bs_init, "bs init");
 }
 
-/* ---------------- create / open blob ---------------- */
+static void zvfs_do_bs_unload(void *arg) {
+    zvfs_req_t *req = (zvfs_req_t *)arg;
+    spdk_bs_unload(req->fs->bs, zvfs_op_done, req);
+}
 
-static void zvfs_create_blob_done(void *cb_arg, spdk_blob_id blobid, int bserrno) {
-    zvfs_req_t *req = (zvfs_req_t *)cb_arg;
-    if (bserrno == 0) {
-        req->ctx->blob_id = blobid;
+static int zvfs_bs_unload(zvfs_filesystem_t *fs) {
+    zvfs_req_t req = { .fs = fs };
+    int rc = zvfs_sync_call(&req, zvfs_do_bs_unload, "bs unload");
+    if (rc == 0) {
+        fs->bs = NULL;
     }
-    zvfs_req_done(req, bserrno);
-}
-
-static void zvfs_do_create_blob(void *arg) {
-    zvfs_req_t *req = (zvfs_req_t *)arg;
-    spdk_bs_create_blob(req->ctx->bs, zvfs_create_blob_done, req);
-}
-
-static int zvfs_create_blob(zvfs_context_t *ctx) {
-    zvfs_req_t req = { .ctx = ctx };
-    return zvfs_sync_call(&req, zvfs_do_create_blob, "create blob");
-}
-
-static void zvfs_open_blob_done(void *cb_arg, struct spdk_blob *blb, int bserrno) {
-    zvfs_req_t *req = (zvfs_req_t *)cb_arg;
-    if (bserrno == 0) {
-        req->ctx->blb = blb;
-    }
-    zvfs_req_done(req, bserrno);
-}
-
-static void zvfs_do_open_blob(void *arg) {
-    zvfs_req_t *req = (zvfs_req_t *)arg;
-    spdk_bs_open_blob(req->ctx->bs, req->ctx->blob_id, zvfs_open_blob_done, req);
-}
-
-static int zvfs_open_blob(zvfs_context_t *ctx) {
-    zvfs_req_t req = { .ctx = ctx };
-    return zvfs_sync_call(&req, zvfs_do_open_blob, "open blob");
-}
-
-/* ---------------- resize / sync md ---------------- */
-
-// 把 blob 扩展到占用全部空闲 cluster
-static void zvfs_do_resize_blob(void *arg) {
-    zvfs_req_t *req = (zvfs_req_t *)arg;
-    uint64_t freed = spdk_bs_free_cluster_count(req->ctx->bs);
-    spdk_blob_resize(req->ctx->blb, freed, zvfs_op_done, req);
-}
-
-static int zvfs_resize_blob(zvfs_context_t *ctx) {
-    zvfs_req_t req = { .ctx = ctx };
-    return zvfs_sync_call(&req, zvfs_do_resize_blob, "resize blob");
-}
-
-static void zvfs_do_sync_md(void *arg) {
-    zvfs_req_t *req = (zvfs_req_t *)arg;
-    spdk_blob_sync_md(req->ctx->blb, zvfs_op_done, req);
-}
-
-static int zvfs_sync_md(zvfs_context_t *ctx) {
-    zvfs_req_t req = { .ctx = ctx };
-    return zvfs_sync_call(&req, zvfs_do_sync_md, "sync md");
+    return rc;
 }
 
 /* ---------------- io channel ---------------- */
 
 static void zvfs_do_alloc_channel(void *arg) {
     zvfs_req_t *req = (zvfs_req_t *)arg;
-    req->ctx->channel = spdk_bs_alloc_io_channel(req->ctx->bs);
-    zvfs_req_done(req, req->ctx->channel ? 0 : -ENOMEM);
+    req->fs->channel = spdk_bs_alloc_io_channel(req->fs->bs);
+    zvfs_req_done(req, req->fs->channel ? 0 : -ENOMEM);
 }
 
-static int zvfs_alloc_channel(zvfs_context_t *ctx) {
-    zvfs_req_t req = { .ctx = ctx };
+static int zvfs_alloc_channel(zvfs_filesystem_t *fs) {
+    zvfs_req_t req = { .fs = fs };
     return zvfs_sync_call(&req, zvfs_do_alloc_channel, "alloc io channel");
 }
 
 static void zvfs_do_free_channel(void *arg) {
     zvfs_req_t *req = (zvfs_req_t *)arg;
-    spdk_bs_free_io_channel(req->ctx->channel);
-    req->ctx->channel = NULL;
+    spdk_bs_free_io_channel(req->fs->channel);
+    req->fs->channel = NULL;
     zvfs_req_done(req, 0);
 }
 
-static int zvfs_free_channel(zvfs_context_t *ctx) {
-    zvfs_req_t req = { .ctx = ctx };
+static int zvfs_free_channel(zvfs_filesystem_t *fs) {
+    zvfs_req_t req = { .fs = fs };
     return zvfs_sync_call(&req, zvfs_do_free_channel, "free io channel");
 }
 
-/* ---------------- read / write ---------------- */
+/* ---------------- blob create / open / close ---------------- */
+
+static void zvfs_create_blob_done(void *cb_arg, spdk_blob_id blobid, int bserrno) {
+    zvfs_req_t *req = (zvfs_req_t *)cb_arg;
+    if (bserrno == 0) {
+        req->blob_id = blobid;
+    }
+    zvfs_req_done(req, bserrno);
+}
+
+static void zvfs_do_create_blob(void *arg) {
+    zvfs_req_t *req = (zvfs_req_t *)arg;
+    spdk_bs_create_blob(req->fs->bs, zvfs_create_blob_done, req);
+}
+
+static void zvfs_open_blob_done(void *cb_arg, struct spdk_blob *blb, int bserrno) {
+    zvfs_req_t *req = (zvfs_req_t *)cb_arg;
+    if (bserrno == 0) {
+        req->blb = blb;
+    }
+    zvfs_req_done(req, bserrno);
+}
+
+static void zvfs_do_open_blob(void *arg) {
+    zvfs_req_t *req = (zvfs_req_t *)arg;
+    spdk_bs_open_blob(req->fs->bs, req->blob_id, zvfs_open_blob_done, req);
+}
+
+static void zvfs_do_delete_blob(void *arg) {
+    zvfs_req_t *req = (zvfs_req_t *)arg;
+    spdk_bs_delete_blob(req->fs->bs, req->blob_id, zvfs_op_done, req);
+}
+
+// 新建一个空 blob 并打开, 结果写入 file
+static int zvfs_blob_create(zvfs_filesystem_t *fs, zvfs_file_t *file) {
+    zvfs_req_t req = { .fs = fs };
+    int rc = zvfs_sync_call(&req, zvfs_do_create_blob, "create blob");
+    if (rc != 0) {
+        return rc;
+    }
+    rc = zvfs_sync_call(&req, zvfs_do_open_blob, "open blob");
+    if (rc != 0) {
+        zvfs_sync_call(&req, zvfs_do_delete_blob, "delete blob");
+        return rc;
+    }
+    file->blob_id = req.blob_id;
+    file->blb = req.blb;
+    return 0;
+}
+
+static void zvfs_do_close_blob(void *arg) {
+    zvfs_req_t *req = (zvfs_req_t *)arg;
+    spdk_blob_close(req->blb, zvfs_op_done, req);
+}
+
+static int zvfs_blob_close(zvfs_filesystem_t *fs, zvfs_file_t *file) {
+    zvfs_req_t req = { .fs = fs, .blb = file->blb };
+    int rc = zvfs_sync_call(&req, zvfs_do_close_blob, "close blob");
+    file->blb = NULL;
+    return rc;
+}
+
+/* ---------------- resize / sync md ---------------- */
+
+static void zvfs_do_resize_blob(void *arg) {
+    zvfs_req_t *req = (zvfs_req_t *)arg;
+    spdk_blob_resize(req->blb, req->clusters, zvfs_op_done, req);
+}
+
+static void zvfs_do_sync_md(void *arg) {
+    zvfs_req_t *req = (zvfs_req_t *)arg;
+    spdk_blob_sync_md(req->blb, zvfs_op_done, req);
+}
+
+static int zvfs_blob_resize(zvfs_filesystem_t *fs, zvfs_file_t *file, uint64_t clusters) {
+    zvfs_req_t req = { .fs = fs, .blb = file->blb, .clusters = clusters };
+    int rc = zvfs_sync_call(&req, zvfs_do_resize_blob, "resize blob");
+    if (rc != 0) {
+        return rc;
+    }
+    file->clusters = clusters;
+    return zvfs_sync_call(&req, zvfs_do_sync_md, "sync md");
+}
+
+/* ---------------- blob read / write ---------------- */
 
 static void zvfs_do_write(void *arg) {
     zvfs_req_t *req = (zvfs_req_t *)arg;
-    spdk_blob_io_write(req->ctx->blb, req->ctx->channel, req->buf, req->offset, req->length,
+    spdk_blob_io_write(req->blb, req->fs->channel, req->buf, req->offset, req->length,
                        zvfs_op_done, req);
 }
 
-static int zvfs_write(zvfs_context_t *ctx, void *buf, uint64_t offset, uint64_t length) {
-    zvfs_req_t req = { .ctx = ctx, .buf = buf, .offset = offset, .length = length };
+static int zvfs_blob_write(zvfs_filesystem_t *fs, zvfs_file_t *file, void *buf,
+                           uint64_t offset, uint64_t length) {
+    zvfs_req_t req = { .fs = fs, .blb = file->blb, .buf = buf, .offset = offset, .length = length };
     return zvfs_sync_call(&req, zvfs_do_write, "blob write");
 }
 
 static void zvfs_do_read(void *arg) {
     zvfs_req_t *req = (zvfs_req_t *)arg;
-    spdk_blob_io_read(req->ctx->blb, req->ctx->channel, req->buf, req->offset, req->length,
+    spdk_blob_io_read(req->blb, req->fs->channel, req->buf, req->offset, req->length,
                       zvfs_op_done, req);
 }
 
-static int zvfs_read(zvfs_context_t *ctx, void *buf, uint64_t offset, uint64_t length) {
-    zvfs_req_t req = { .ctx = ctx, .buf = buf, .offset = offset, .length = length };
+static int zvfs_blob_read(zvfs_filesystem_t *fs, zvfs_file_t *file, void *buf,
+                          uint64_t offset, uint64_t length) {
+    zvfs_req_t req = { .fs = fs, .blb = file->blb, .buf = buf, .offset = offset, .length = length };
     return zvfs_sync_call(&req, zvfs_do_read, "blob read");
 }
 
-/* ---------------- close / unload ---------------- */
+/* ---------------- 字节粒度读写 ---------------- */
 
-static void zvfs_do_close_blob(void *arg) {
-    zvfs_req_t *req = (zvfs_req_t *)arg;
-    spdk_blob_close(req->ctx->blb, zvfs_op_done, req);
-}
+// 从字节偏移 pos 读 count 字节, 调用者保证范围在 blob 已分配空间内
+static int zvfs_pread_bytes(zvfs_file_t *file, uint8_t *dst, size_t count, uint64_t pos) {
+    uint64_t unit = g_fs.io_unit_size;
 
-static int zvfs_close_blob(zvfs_context_t *ctx) {
-    zvfs_req_t req = { .ctx = ctx };
-    int rc = zvfs_sync_call(&req, zvfs_do_close_blob, "close blob");
-    ctx->blb = NULL;
-    return rc;
-}
+    while (count > 0) {
+        uint64_t head = pos % unit;
+        size_t n = spdk_min(count, ZVFS_DMA_BUF_SIZE - head);
+        uint64_t units = (head + n + unit - 1) / unit;
 
-static void zvfs_do_bs_unload(void *arg) {
-    zvfs_req_t *req = (zvfs_req_t *)arg;
-    spdk_bs_unload(req->ctx->bs, zvfs_op_done, req);
-}
+        int rc = zvfs_blob_read(&g_fs, file, g_fs.dma_buf, pos / unit, units);
+        if (rc != 0) {
+            return rc;
+        }
+        memcpy(dst, g_fs.dma_buf + head, n);
 
-static int zvfs_bs_unload(zvfs_context_t *ctx) {
-    zvfs_req_t req = { .ctx = ctx };
-    int rc = zvfs_sync_call(&req, zvfs_do_bs_unload, "bs unload");
-    if (rc == 0) {
-        ctx->bs = NULL;
+        dst += n;
+        pos += n;
+        count -= n;
     }
-    return rc;
+    return 0;
 }
 
-// 按与初始化相反的顺序释放已经建立的资源, 返回第一个错误
-static int zvfs_cleanup(zvfs_context_t *ctx) {
-    int rc = 0, ret;
+// 向字节偏移 pos 写 count 字节; src 为 NULL 时写零
+static int zvfs_pwrite_bytes(zvfs_file_t *file, const uint8_t *src, uint64_t count, uint64_t pos) {
+    uint64_t unit = g_fs.io_unit_size;
+    int rc;
 
-    // 有打开的 blob 时 spdk_bs_unload 会返回 -EBUSY, 必须先关闭
-    if (ctx->blb && (ret = zvfs_close_blob(ctx)) != 0 && rc == 0) {
-        rc = ret;
+    while (count > 0) {
+        uint64_t head = pos % unit;
+        uint64_t n = spdk_min(count, ZVFS_DMA_BUF_SIZE - head);
+        uint64_t units = (head + n + unit - 1) / unit;
+
+        // 首尾不是整个 io unit 时, 先读出原内容再修改
+        if (head != 0 || (head + n) % unit != 0) {
+            rc = zvfs_blob_read(&g_fs, file, g_fs.dma_buf, pos / unit, units);
+            if (rc != 0) {
+                return rc;
+            }
+        }
+        if (src) {
+            memcpy(g_fs.dma_buf + head, src, n);
+            src += n;
+        } else {
+            memset(g_fs.dma_buf + head, 0, n);
+        }
+        rc = zvfs_blob_write(&g_fs, file, g_fs.dma_buf, pos / unit, units);
+        if (rc != 0) {
+            return rc;
+        }
+
+        pos += n;
+        count -= n;
     }
-    if (ctx->channel && (ret = zvfs_free_channel(ctx)) != 0 && rc == 0) {
-        rc = ret;
-    }
-    if (ctx->bs && (ret = zvfs_bs_unload(ctx)) != 0 && rc == 0) {
-        rc = ret;
-    }
-    return rc;
+    return 0;
 }
 
-/* ---------------- 工作线程 ---------------- */
+/* ---------------- SPDK 启动与退出 ---------------- */
 
-static void *zvfs_worker(void *arg) {
-    zvfs_context_t *ctx = (zvfs_context_t *)arg;
-    uint8_t *w_buf = NULL;
-    uint8_t *r_buf = NULL;
-    int rc, ret;
-
-    if ((rc = zvfs_bs_init(ctx)) != 0) goto out;
-    if ((rc = zvfs_create_blob(ctx)) != 0) goto out;
-    if ((rc = zvfs_open_blob(ctx)) != 0) goto out;
-    if ((rc = zvfs_resize_blob(ctx)) != 0) goto out;
-    if ((rc = zvfs_sync_md(ctx)) != 0) goto out;
-    if ((rc = zvfs_alloc_channel(ctx)) != 0) goto out;
-
-    w_buf = spdk_zmalloc(ctx->io_unit_size, 0x1000, NULL, SPDK_ENV_LCORE_ID_ANY, SPDK_MALLOC_DMA);
-    r_buf = spdk_zmalloc(ctx->io_unit_size, 0x1000, NULL, SPDK_ENV_LCORE_ID_ANY, SPDK_MALLOC_DMA);
-    if (w_buf == NULL || r_buf == NULL) {
-        SPDK_ERRLOG("dma buffer malloc failed\n");
-        rc = -ENOMEM;
-        goto out;
-    }
-    memset(w_buf, 'B', ctx->io_unit_size - 1);
-
-    if ((rc = zvfs_write(ctx, w_buf, 0, 1)) != 0) goto out;
-    if ((rc = zvfs_read(ctx, r_buf, 0, 1)) != 0) goto out;
-    SPDK_NOTICELOG("size:%ld, buffer:%s\r\n", ctx->io_unit_size, r_buf);
-
-    // 长时间运行, 等待 Ctrl+C
-    SPDK_NOTICELOG("running, press Ctrl+C to exit\n");
-    zvfs_sem_wait(&g_exit_sem);
-
-out:
-    ret = zvfs_cleanup(ctx);
-    if (rc == 0) {
-        rc = ret;
-    }
-    spdk_free(w_buf);
-    spdk_free(r_buf);
-    spdk_app_stop(rc);
-    return NULL;
+static void zvfs_app_entry(void *arg) {
+    g_app_started = true;
+    sem_post(&g_app_ready);
 }
 
-/* ---------------- 启动与退出 ---------------- */
-
-// Ctrl+C (SIGINT) 或 SIGTERM 时由 SPDK 在 app 线程上调用, 只通知, 不在这里清理
-static void zvfs_shutdown(void) {
-    SPDK_NOTICELOG("shutting down\n");
-    sem_post(&g_exit_sem);
-}
-
-static void *zvfs_create_worker(void *arg) {
-    zvfs_context_t *ctx = (zvfs_context_t *)arg;
-    ctx->worker_started = pthread_create(&ctx->worker, NULL, zvfs_worker, ctx) == 0;
-    return NULL;
-}
-
-static void zvfs_entry(void *arg) {
-    zvfs_context_t *ctx = (zvfs_context_t *)arg;
-
-    // 新线程默认继承 reactor 的 CPU 绑定, 会和忙轮询的 reactor 抢核, 这里解除绑定后再创建
-    spdk_call_unaffinitized(zvfs_create_worker, ctx);
-    if (!ctx->worker_started) {
-        SPDK_ERRLOG("create worker thread failed\n");
-        spdk_app_stop(-1);
-    }
-}
-
-int main(int argc, char *argv[]) {
-    printf("hello world\r\n");
-
+// spdk_app_start 会一直阻塞到 spdk_app_stop, 所以单独占用一个线程
+static void *zvfs_app_main(void *arg) {
     struct spdk_app_opts opts = {};
-    spdk_app_opts_init(&opts, sizeof(struct spdk_app_opts));
-    opts.name = "zv-fs";
-    opts.json_config_file = argv[1];
-    opts.shutdown_cb = zvfs_shutdown;
+    spdk_app_opts_init(&opts, sizeof(opts));
+    opts.name = "zvfs";
+    opts.json_config_file = (const char *)arg;
+    // 作为库嵌入其他进程: 不接管信号, 不开 RPC, 不占 CPU 锁文件
+    opts.disable_signal_handlers = true;
+    opts.rpc_addr = NULL;
+    opts.disable_cpumask_locks = true;
+    // 级别更高时, 在终端上运行 spdk_app_start 会先停顿 10 秒
+    opts.print_level = SPDK_LOG_WARN;
 
-    zvfs_context_t *ctx = calloc(1, sizeof(zvfs_context_t));
-    if (ctx == NULL)
-        return -1;
-    sem_init(&g_exit_sem, 0, 0);
+    const char *no_huge = getenv("ZVFS_NO_HUGE");
+    if (no_huge && strcmp(no_huge, "1") == 0) {
+        opts.no_huge = true;
+        opts.mem_size = ZVFS_NO_HUGE_MEM_MB;
+    }
 
-    int ret = spdk_app_start(&opts, zvfs_entry, ctx);
-    if (ret) {
-        SPDK_NOTICELOG("ERROR\r\n");
+    int rc = spdk_app_start(&opts, zvfs_app_entry, NULL);
+    if (g_app_started) {
+        spdk_app_fini();
     } else {
-        SPDK_NOTICELOG("SUCCESS\r\n");
+        SPDK_ERRLOG("spdk_app_start failed: %d\n", rc);
+        sem_post(&g_app_ready);
+    }
+    return NULL;
+}
+
+// 按与初始化相反的顺序释放已经建立的资源, 然后停止 SPDK 线程
+static void zvfs_teardown(void) {
+    // 有打开的 blob 时 spdk_bs_unload 会返回 -EBUSY, 必须先关闭
+    for (int i = 0; i < ZVFS_MAX_FILES; i++) {
+        if (g_files[i].blb) {
+            zvfs_blob_close(&g_fs, &g_files[i]);
+        }
+    }
+    if (g_fs.channel) {
+        zvfs_free_channel(&g_fs);
+    }
+    if (g_fs.bs) {
+        zvfs_bs_unload(&g_fs);
+    }
+    spdk_free(g_fs.dma_buf);
+    g_fs.dma_buf = NULL;
+
+    spdk_app_stop(0);
+    pthread_join(g_app_pthread, NULL);
+}
+
+static void zvfs_exit(void) {
+    // 子进程里没有 SPDK 线程, 清理会永远等待
+    if (getpid() != g_pid) {
+        return;
+    }
+    pthread_mutex_lock(&g_lock);
+    if (g_state == ZVFS_READY) {
+        zvfs_teardown();
+        g_state = ZVFS_STOPPED;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+static int zvfs_start(void) {
+    const char *config = getenv("ZVFS_CONFIG");
+    if (config == NULL) {
+        SPDK_ERRLOG("environment variable ZVFS_CONFIG is not set\n");
+        return -EINVAL;
     }
 
-    // 工作线程以 spdk_app_stop 结束, 此时 join 不会阻塞 reactor
-    if (ctx->worker_started) {
-        pthread_join(ctx->worker, NULL);
-    }
-    spdk_app_fini();
-    sem_destroy(&g_exit_sem);
-    free(ctx);
+    sem_init(&g_app_ready, 0, 0);
 
-    return ret ? 1 : 0;
+    // 让宿主程序的异步信号仍由它自己的线程处理 (新线程继承信号掩码)
+    sigset_t block, old;
+    sigemptyset(&block);
+    sigaddset(&block, SIGINT);
+    sigaddset(&block, SIGTERM);
+    sigaddset(&block, SIGHUP);
+    sigaddset(&block, SIGQUIT);
+    sigaddset(&block, SIGUSR1);
+    sigaddset(&block, SIGUSR2);
+    sigaddset(&block, SIGALRM);
+    sigaddset(&block, SIGCHLD);
+    pthread_sigmask(SIG_BLOCK, &block, &old);
+    int rc = pthread_create(&g_app_pthread, NULL, zvfs_app_main, (void *)config);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    if (rc != 0) {
+        return -rc;
+    }
+
+    zvfs_sem_wait(&g_app_ready);
+    if (!g_app_started) {
+        pthread_join(g_app_pthread, NULL);
+        return -EIO;
+    }
+
+    if ((rc = zvfs_bs_init(&g_fs)) != 0) goto err;
+    if ((rc = zvfs_alloc_channel(&g_fs)) != 0) goto err;
+
+    g_fs.dma_buf = spdk_zmalloc(ZVFS_DMA_BUF_SIZE, 0x1000, NULL, SPDK_ENV_LCORE_ID_ANY,
+                                SPDK_MALLOC_DMA);
+    if (g_fs.dma_buf == NULL) {
+        rc = -ENOMEM;
+        goto err;
+    }
+
+    // 在 SPDK/DPDK 之后注册, 退出时会先于它们的清理函数执行
+    atexit(zvfs_exit);
+    return 0;
+
+err:
+    zvfs_teardown();
+    return rc;
+}
+
+// 调用者持有 g_lock; 初始化只尝试一次
+static int zvfs_ensure_ready(void) {
+    if (g_state == ZVFS_UNINIT) {
+        g_pid = getpid();
+        g_state = zvfs_start() == 0 ? ZVFS_READY : ZVFS_FAILED;
+    }
+    return g_state == ZVFS_READY && getpid() == g_pid ? 0 : -EIO;
+}
+
+/* ---------------- POSIX 风格接口 ---------------- */
+
+bool zvfs_is_path(const char *path) {
+    return path && strncmp(path, ZVFS_PATH_PREFIX, strlen(ZVFS_PATH_PREFIX)) == 0;
+}
+
+bool zvfs_is_fd(int fd) {
+    return fd >= ZVFS_FD_BASE && fd < ZVFS_FD_BASE + ZVFS_MAX_FDS;
+}
+
+// 解锁并按 POSIX 约定返回: 负的 ret 是 -errno
+static ssize_t zvfs_unlock_return(ssize_t ret) {
+    pthread_mutex_unlock(&g_lock);
+    if (ret < 0) {
+        errno = (int)-ret;
+        return -1;
+    }
+    return ret;
+}
+
+// 调用者持有 g_lock
+static zvfs_handle_t *zvfs_get_handle(int fd) {
+    if (!zvfs_is_fd(fd) || g_state != ZVFS_READY || getpid() != g_pid) {
+        return NULL;
+    }
+    zvfs_handle_t *h = &g_handles[fd - ZVFS_FD_BASE];
+    return h->file ? h : NULL;
+}
+
+static zvfs_file_t *zvfs_find_file(const char *name) {
+    for (int i = 0; i < ZVFS_MAX_FILES; i++) {
+        if (g_files[i].blb && strcmp(g_files[i].filename, name) == 0) {
+            return &g_files[i];
+        }
+    }
+    return NULL;
+}
+
+static int zvfs_new_file(const char *name, zvfs_file_t **out) {
+    for (int i = 0; i < ZVFS_MAX_FILES; i++) {
+        zvfs_file_t *file = &g_files[i];
+        if (file->blb) {
+            continue;
+        }
+        int rc = zvfs_blob_create(&g_fs, file);
+        if (rc != 0) {
+            return rc;
+        }
+        strcpy(file->filename, name);   // 长度已由调用者检查
+        file->size = 0;
+        file->clusters = 0;
+        *out = file;
+        return 0;
+    }
+    return -ENOSPC;
+}
+
+// 成功返回 fd, 失败返回 -errno
+static int zvfs_open_locked(const char *name, int flags) {
+    int idx = 0;
+    while (idx < ZVFS_MAX_FDS && g_handles[idx].file) {
+        idx++;
+    }
+    if (idx == ZVFS_MAX_FDS) {
+        return -EMFILE;
+    }
+
+    zvfs_file_t *file = zvfs_find_file(name);
+    if (file == NULL) {
+        if (!(flags & O_CREAT)) {
+            return -ENOENT;
+        }
+        int rc = zvfs_new_file(name, &file);
+        if (rc != 0) {
+            return rc;
+        }
+    } else if ((flags & O_CREAT) && (flags & O_EXCL)) {
+        return -EEXIST;
+    } else if ((flags & O_TRUNC) && (flags & O_ACCMODE) != O_RDONLY) {
+        int rc = zvfs_blob_resize(&g_fs, file, 0);
+        if (rc != 0) {
+            return rc;
+        }
+        file->size = 0;
+    }
+
+    g_handles[idx] = (zvfs_handle_t) { .file = file, .offset = 0, .flags = flags };
+    return ZVFS_FD_BASE + idx;
+}
+
+int zvfs_open(const char *path, int flags, ...) {
+    if (!zvfs_is_path(path)) {
+        errno = EINVAL;
+        return -1;
+    }
+    // 文件名是前缀之后的部分, 没有目录层级; 权限位 mode 忽略
+    const char *name = path + strlen(ZVFS_PATH_PREFIX);
+    if (*name == '\0') {
+        errno = EISDIR;
+        return -1;
+    }
+    if (strlen(name) >= FILENAME_LEN) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    if ((flags & O_DIRECTORY) || (flags & O_PATH)) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_lock);
+    int rc = zvfs_ensure_ready();
+    if (rc == 0) {
+        rc = zvfs_open_locked(name, flags);
+    }
+    return (int)zvfs_unlock_return(rc);
+}
+
+ssize_t zvfs_read(int fd, void *buf, size_t count) {
+    pthread_mutex_lock(&g_lock);
+
+    zvfs_handle_t *h = zvfs_get_handle(fd);
+    if (h == NULL || (h->flags & O_ACCMODE) == O_WRONLY) {
+        return zvfs_unlock_return(-EBADF);
+    }
+    if (buf == NULL && count > 0) {
+        return zvfs_unlock_return(-EFAULT);
+    }
+    if (h->offset >= h->file->size) {
+        return zvfs_unlock_return(0);
+    }
+
+    count = spdk_min(count, ZVFS_MAX_RW);
+    count = spdk_min(count, h->file->size - h->offset);
+    if (zvfs_pread_bytes(h->file, buf, count, h->offset) != 0) {
+        return zvfs_unlock_return(-EIO);
+    }
+    h->offset += count;
+    return zvfs_unlock_return((ssize_t)count);
+}
+
+// 成功返回写入字节数, 失败返回 -errno
+static ssize_t zvfs_write_locked(zvfs_handle_t *h, const void *buf, size_t count) {
+    zvfs_file_t *file = h->file;
+    uint64_t pos = (h->flags & O_APPEND) ? file->size : h->offset;
+
+    if (count == 0) {
+        return 0;
+    }
+    count = spdk_min(count, ZVFS_MAX_RW);
+    if (pos > (uint64_t)INT64_MAX - count) {
+        return -EFBIG;
+    }
+
+    uint64_t end = pos + count;
+    uint64_t clusters = (end - 1) / g_fs.cluster_size + 1;
+    if (clusters > file->clusters) {
+        int rc = zvfs_blob_resize(&g_fs, file, clusters);
+        if (rc != 0) {
+            return rc == -ENOSPC ? -ENOSPC : -EIO;
+        }
+    }
+
+    // lseek 越过末尾后写入, 中间的空洞要读出零; 新分配的 cluster 不保证是零
+    if (pos > file->size && zvfs_pwrite_bytes(file, NULL, pos - file->size, file->size) != 0) {
+        return -EIO;
+    }
+    if (zvfs_pwrite_bytes(file, buf, count, pos) != 0) {
+        return -EIO;
+    }
+
+    file->size = spdk_max(file->size, end);
+    h->offset = end;
+    return (ssize_t)count;
+}
+
+ssize_t zvfs_write(int fd, const void *buf, size_t count) {
+    pthread_mutex_lock(&g_lock);
+
+    zvfs_handle_t *h = zvfs_get_handle(fd);
+    if (h == NULL || (h->flags & O_ACCMODE) == O_RDONLY) {
+        return zvfs_unlock_return(-EBADF);
+    }
+    if (buf == NULL && count > 0) {
+        return zvfs_unlock_return(-EFAULT);
+    }
+    return zvfs_unlock_return(zvfs_write_locked(h, buf, count));
+}
+
+off_t zvfs_lseek(int fd, off_t offset, int whence) {
+    pthread_mutex_lock(&g_lock);
+
+    zvfs_handle_t *h = zvfs_get_handle(fd);
+    if (h == NULL) {
+        return zvfs_unlock_return(-EBADF);
+    }
+
+    int64_t base;
+    switch (whence) {
+    case SEEK_SET:
+        base = 0;
+        break;
+    case SEEK_CUR:
+        base = (int64_t)h->offset;
+        break;
+    case SEEK_END:
+        base = (int64_t)h->file->size;
+        break;
+    default:
+        return zvfs_unlock_return(-EINVAL);
+    }
+
+    if (offset > 0 && base > INT64_MAX - offset) {
+        return zvfs_unlock_return(-EOVERFLOW);
+    }
+    if (base + offset < 0) {
+        return zvfs_unlock_return(-EINVAL);
+    }
+    h->offset = (uint64_t)(base + offset);
+    return zvfs_unlock_return((ssize_t)h->offset);
+}
+
+// 只释放句柄; 文件和它的 blob 保留到进程退出
+int zvfs_close(int fd) {
+    pthread_mutex_lock(&g_lock);
+
+    zvfs_handle_t *h = zvfs_get_handle(fd);
+    if (h == NULL) {
+        return (int)zvfs_unlock_return(-EBADF);
+    }
+    h->file = NULL;
+    return (int)zvfs_unlock_return(0);
 }
